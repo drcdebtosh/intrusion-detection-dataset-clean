@@ -78,6 +78,66 @@ We have built and executed the first part of the machine learning pipeline (Data
 
 ---
 
+## 🚀 How to Run the Pipeline
+
+### 1. Download the Dataset
+The raw CSV files must be downloaded from Kaggle:
+* **Kaggle Link**: [CIC-IDS2017 Dataset on Kaggle](https://www.kaggle.com/datasets/cicdataset/cicids2017)
+* Download the ZIP, extract it, and place the **8 raw CSV files** directly into the root folder of this repository.
+
+### 2. Setup the Environment
+Clone this repository, navigate into the project folder, set up a virtual environment, and install dependencies:
+```bash
+# Clone the repository
+git clone https://github.com/drcdebtosh/intrusion-detection-dataset-clean.git
+cd intrusion-detection-dataset-clean
+
+# Create virtual environment
+python -m venv .venv
+
+# Activate virtual environment
+# On Windows:
+.venv\Scripts\activate
+# On Linux/macOS:
+source .venv/bin/activate
+
+# Install required libraries
+pip install -r requirements.txt
+```
+
+### 3. Run the Preprocessing Pipeline
+Execute the scripts in the following order:
+
+#### Step A: Merge & Deduplicate
+Combine the 8 daily CSV files and remove duplicate records:
+```bash
+python merge_and_clean.py
+```
+* **Output**: `CICIDS2017_merged_deduplicated.csv`
+
+#### Step B: Handle Missing/Infinite Values & Target Isolation
+Replace infinite/null values and separate features ($X$) from the classification targets ($y$):
+```bash
+python preprocess.py
+```
+* **Output**: `CICIDS2017_cleaned_X_y.csv`
+
+#### Step C: Dimensionality Reduction (Correlation Analysis)
+Identify and drop zero-variance features and highly redundant features with a correlation threshold $> 0.95$:
+```bash
+python correlation_reduction.py
+```
+* **Output**: `CICIDS2017_reduced.csv`
+
+#### Step D: Stratified Splitting & Scaling
+Perform a stratified 80:20 train/test split, standard scale the features, and integer-encode the target classes:
+```bash
+python scale_and_split.py
+```
+* **Outputs**: `train_data.npz`, `test_data.npz`, `scaler.joblib`, `label_encoder.joblib`
+
+---
+
 ## 💡 Why We Did This (The Rationale)
 
 1. **Deduplication to Prevent Overfitting**: Having duplicate network packets across training and testing splits creates artificial model performance (overfitting on memorized flows). Removing them ensures realistic evaluation.
