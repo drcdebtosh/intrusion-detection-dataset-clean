@@ -2,7 +2,7 @@
 
 A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2017** intrusion detection dataset. It takes 8 raw daily CSV files (2.83M network-flow records) and produces clean, deduplicated, scaled, stratified train/test arrays ready for modeling.
 
-> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade: Parquet, orchestration, data-quality checks, SQL warehouse layer) is in progress. See the [Roadmap](#-roadmap).
+> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade) is in progress: the **Parquet + DuckDB benchmark is done** (up to ~107x faster queries, 70% smaller files, see [Benchmarks](#-benchmarks-csv-vs-parquet-pandas-vs-duckdb)). Data-quality checks, PostgreSQL and Airflow are next. See the [Roadmap](#-roadmap).
 
 ---
 
@@ -17,6 +17,8 @@ A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2
 | Train / test split | **2,016,638 / 504,160** (stratified 80:20) |
 | Features | **78 -> 47** (8 constant + 23 highly correlated dropped, abs(r) > 0.95) |
 | Classes | **15** (BENIGN + 14 attack types) |
+| Query speedup (CSV + pandas -> Parquet + DuckDB) | **22.40 s -> 0.21 s (~107x)** |
+| File size (merged, deduplicated data) | **883.1 MB (CSV) -> 261.4 MB (Parquet), 70% smaller** |
 
 ### Class distribution (after cleaning)
 
@@ -40,9 +42,41 @@ A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2
 
 The stratified split keeps every class at the same proportion in train and test. Even so, the test set holds only 2 Heartbleed, 4 SQL Injection and 7 Infiltration records, so metrics for these classes are statistically unreliable.
 
+---
+
+## ⚡ Benchmarks: CSV vs Parquet, pandas vs DuckDB
+
+**Test machine:** AMD Ryzen 5 4600H (6 cores) | 15 GB usable RAM | Python 3.11.9 | Windows
+
+**Query:** record count and average flow duration per attack label, run on `CICIDS2017_merged_deduplicated.csv` (2,522,362 rows x 79 columns). Each timing is the **median of 3 runs**.
+
+| Tool | Format | Median time | vs baseline |
+|---|---|---:|---:|
+| pandas | CSV | 22.40 s | 1x (baseline) |
+| DuckDB | CSV | 10.92 s | ~2x faster |
+| pandas | Parquet | 1.28 s | ~17x faster |
+| **DuckDB** | **Parquet** | **0.21 s** | **~107x faster** |
+
+### File size (same merged, deduplicated data)
+
+| Format | Size | Change |
+|---|---:|---:|
+| CSV | 883.1 MB | n/a |
+| Parquet (ZSTD) | 261.4 MB | **70% smaller** |
+
+Converting CSV to Parquet took **55.2 s**. This is a one-time cost, paid once and recovered on every later query.
+
+### How to read these numbers
+
+- **Why Parquet is faster:** it stores data by column, so this query reads 2 of 79 columns instead of the whole file. The pandas-on-Parquet runs read only those 2 columns, while pandas-on-CSV must parse all 79. That is a real advantage of the format, and also why the gain is largest for column-selective queries like this one. Queries that touch most columns will see smaller gains.
+- **Why DuckDB is faster:** it runs SQL directly on the file, in parallel, without loading everything into memory first.
+- **Units:** sizes in this section are in decimal MB (1 MB = 1,000,000 bytes), as printed by the benchmark script. The baseline table below reports sizes in MiB (1 MiB = 1,048,576 bytes), so the same merged CSV appears as 842.17 MB there and 883.1 MB here. They are the same file.
+
+Reproduce: `python parquet_duckdb_benchmark.py`
+
 ### Baseline (v1: pandas + intermediate CSVs)
 
-Measured on a single run on a consumer laptop. This is the baseline the data engineering upgrade will be compared against.
+Measured on a single run on the same laptop. This is the baseline the remaining data engineering work will be compared against.
 
 | Step | Script | Runtime | Output size |
 |---|---|---:|---:|
@@ -54,17 +88,15 @@ Measured on a single run on a consumer laptop. This is the baseline the data eng
 
 About 175 s (63%) of total runtime is spent writing intermediate CSV files.
 
-### Storage format comparison
-
-Compared on the same 47-feature data (train + test combined for `.npz`):
+### Storage format comparison (47-feature data)
 
 | Format | Size on disk | Load time |
 |---|---:|---:|
 | CSV (`CICIDS2017_reduced.csv`) | 537.83 MB | _TODO_ |
 | `.npz` (`train_data.npz` + `test_data.npz`) | 245.22 MB (about 54% smaller than CSV) | _TODO_ |
-| Parquet | _TODO_ | _TODO_ |
+| Parquet (47 features) | _TODO_ | _TODO_ |
 
-For reference, the merged 79-column CSV is 842.17 MB, so the full chain from merged CSV to `.npz` is about 71% smaller, but part of that saving comes from dropping 31 features, not from the format.
+The Parquet benchmark above uses the 79-column merged file, so it is not directly comparable to this table. Part of the saving from the merged CSV to `.npz` (about 71%) comes from dropping 31 features, not from the format.
 
 ---
 
@@ -133,6 +165,10 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 - **`LabelEncoder`** maps class names (`BENIGN`, `DDoS`, ...) to integers `0`-`14`.
 - Outputs: `train_data.npz` (196.20 MB), `test_data.npz` (49.02 MB), `scaler.joblib`, `label_encoder.joblib`
 
+### Benchmark (`parquet_duckdb_benchmark.py`)
+- Run after Step 1. Converts `CICIDS2017_merged_deduplicated.csv` to Parquet (ZSTD) with DuckDB, compares file sizes, and times the same aggregation four ways (pandas/DuckDB on CSV/Parquet).
+- Output: `CICIDS2017_merged_deduplicated.parquet` (not committed)
+
 > Large generated files are not committed to the repo. Run the pipeline locally to produce them.
 
 ---
@@ -143,6 +179,7 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 - **Known dataset issues.** CIC-IDS2017 has documented flow-construction and labeling errors (Engelen et al., 2021, *"Troubleshooting an Intrusion Detection Dataset: the CICIDS2017 Case Study"*). This pipeline does not correct them, so results should be read as benchmark-style, not production-grade.
 - **Heavy class imbalance.** BENIGN is about 83% of the data, while Heartbleed has 11 records. Stratification keeps rare classes in both splits, but evaluation on them will be noisy.
 - **Label encoding artifact.** The raw labels for web attacks contain a non-ASCII dash that some environments show as `?`. Label normalization is on the roadmap.
+- **Single-machine benchmarks.** All timings come from one laptop and one query. Treat them as a comparison between approaches, not as absolute numbers.
 
 ---
 
@@ -173,6 +210,11 @@ python correlation_reduction.py    # Step 3
 python scale_and_split.py          # Step 4
 ```
 
+### 4. (Optional) Run the Parquet + DuckDB benchmark
+```bash
+python parquet_duckdb_benchmark.py   # needs Step 1 output
+```
+
 ---
 
 ## 💡 Design Decisions
@@ -183,15 +225,17 @@ python scale_and_split.py          # Step 4
 4. **Stratify the split.** A plain random split could leave rare attack classes out of the test set entirely.
 5. **Save the scaler and encoder.** `scaler.joblib` and `label_encoder.joblib` make inference-time preprocessing identical to training.
 6. **Store arrays as compressed `.npz`.** Binary arrays are much smaller than float strings in CSV (537.83 MB -> 245.22 MB for the same 47 features).
+7. **Move intermediate storage to Parquet + DuckDB.** The benchmark shows a columnar format and an analytical engine cut both file size (70%) and query time (up to ~107x) on the same data, so the next pipeline version replaces intermediate CSVs with Parquet.
 
 ---
 
 ## 🗺️ Roadmap
 
 **Data engineering upgrade (in progress)**
-- [ ] Replace intermediate CSVs with **Parquet**, partitioned by capture day
-- [ ] Fill in the storage format benchmark (load times, Parquet size)
-- [ ] Move dedup and cleaning to **DuckDB / PySpark** to avoid holding 2.8M rows in pandas memory
+- [x] Benchmark **Parquet + DuckDB** against CSV + pandas (size and query time, see above)
+- [ ] Replace intermediate CSVs with **Parquet** inside the pipeline, partitioned by capture day
+- [ ] Complete the 47-feature storage format table (load times, Parquet size)
+- [ ] Move dedup and cleaning to **DuckDB** to avoid holding 2.8M rows in pandas memory
 - [ ] Add **data-quality checks** between stages (schema, null/inf counts, row-count assertions, class distribution before/after split)
 - [ ] Move constant/correlation feature selection to the **training split only**
 - [ ] Normalize label names (remove the non-ASCII dash) and replace deprecated `inplace=True` pandas calls
@@ -209,5 +253,6 @@ python scale_and_split.py          # Step 4
 
 ## 🧰 Tech Stack
 
-Python, pandas, NumPy, scikit-learn, joblib
-_Planned:_ Parquet, DuckDB/PySpark, Apache Airflow, Docker, PostgreSQL, pytest, GitHub Actions
+**Used:** Python, pandas, NumPy, scikit-learn, joblib, DuckDB, PyArrow (Parquet)
+
+**Planned:** Apache Airflow, Docker, PostgreSQL, pytest, GitHub Actions

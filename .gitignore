@@ -42,3 +42,9 @@ active_env/
 *.joblib
 *.pkl
 remaining_features.txt
+
+
+*.parquet
+# Local data folder and OS files
+data/
+.DS_Store
