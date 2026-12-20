@@ -2,7 +2,7 @@
 
 A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2017** intrusion detection dataset. It takes 8 raw daily CSV files (2.83M network-flow records) and produces clean, deduplicated, scaled, stratified train/test arrays ready for modeling.
 
-> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade) is in progress: the **Parquet + DuckDB benchmark is done** (up to ~107x faster queries, 70% smaller files, see [Benchmarks](#-benchmarks-csv-vs-parquet-pandas-vs-duckdb)). Data-quality checks, PostgreSQL and Airflow are next. See the [Roadmap](#-roadmap).
+> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade) is in progress. Done so far: the **Parquet + DuckDB benchmark** (up to ~107x faster queries, 70% smaller files, see [Benchmarks](#-benchmarks-csv-vs-parquet-pandas-vs-duckdb)) and **automated data-quality checks** (33 checks across all stages, see [Data Quality Checks](#-data-quality-checks)). PostgreSQL and Airflow are next. See the [Roadmap](#-roadmap).
 
 ---
 
@@ -19,6 +19,7 @@ A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2
 | Classes | **15** (BENIGN + 14 attack types) |
 | Query speedup (CSV + pandas -> Parquet + DuckDB) | **22.40 s -> 0.21 s (~107x)** |
 | File size (merged, deduplicated data) | **883.1 MB (CSV) -> 261.4 MB (Parquet), 70% smaller** |
+| Data-quality checks | **33 automated checks, all passing** (155.4 s) |
 
 ### Class distribution (after cleaning)
 
@@ -173,6 +174,31 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 
 ---
 
+## ✅ Data Quality Checks
+
+`validate.py` verifies the output of every stage against the expected numbers and exits with code 1 if anything is wrong, so an orchestrator or CI job can stop a bad run. It prints PASS or FAIL for each of **33 checks** and reports every failure in one run, instead of stopping at the first one.
+
+| Stage | Checks |
+|---|---|
+| Merge & deduplicate | Row count, column count, **zero duplicate rows**, Label column present, 15 classes |
+| Clean & separate target | Row count, 78 numeric features, **no missing / NaN / infinite values**, 15 classes |
+| Feature reduction | 47 features, **no constant features**, **no feature pair with abs(r) > 0.95** (highest: 0.9472), `remaining_features.txt` matches the CSV |
+| Split, scale, encode | Train / test row counts, no NaN or infinity, **train mean 0 and std 1**, labels 0-14, **each class about 20% in test**, scaler and encoder match the data |
+
+**Performance:** the first version re-read each CSV from disk for every check and took **698.6 s**. Loading each CSV into DuckDB once and reusing it cut this to **155.4 s (4.5x faster)** with identical results.
+
+**Scope and limits:**
+- The expected values (row counts, feature counts, class count) are the baseline numbers from this dataset, stored in one `EXPECTED` block at the top of `validate.py`. If the pipeline is changed on purpose, update them there.
+- The checks currently run after the whole pipeline, not between stages. Wiring them between stages is part of the Airflow step.
+
+Run it after the pipeline:
+
+```bash
+python validate.py
+```
+
+---
+
 ## ⚠️ Known Limitations
 
 - **Feature-selection leakage (mild).** The constant-feature and correlation steps (Step 3) are computed on the full dataset *before* the train/test split. They are unsupervised and never use labels, so the effect is small, but it is not strictly leakage-free. The scaler *is* fit on training data only. Moving Step 3 to run after the split, on the training set only, is on the roadmap.
@@ -180,6 +206,7 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 - **Heavy class imbalance.** BENIGN is about 83% of the data, while Heartbleed has 11 records. Stratification keeps rare classes in both splits, but evaluation on them will be noisy.
 - **Label encoding artifact.** The raw labels for web attacks contain a non-ASCII dash that some environments show as `?`. Label normalization is on the roadmap.
 - **Single-machine benchmarks.** All timings come from one laptop and one query. Treat them as a comparison between approaches, not as absolute numbers.
+- **Dataset-specific validation.** `validate.py` checks against the known numbers of this dataset and this pipeline run. It is not a generic validator, and it does not yet detect train/test row overlap.
 
 ---
 
@@ -210,7 +237,12 @@ python correlation_reduction.py    # Step 3
 python scale_and_split.py          # Step 4
 ```
 
-### 4. (Optional) Run the Parquet + DuckDB benchmark
+### 4. Validate the outputs
+```bash
+python validate.py                   # 33 checks, exits with code 1 on any failure
+```
+
+### 5. (Optional) Run the Parquet + DuckDB benchmark
 ```bash
 python parquet_duckdb_benchmark.py   # needs Step 1 output
 ```
@@ -226,6 +258,7 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 5. **Save the scaler and encoder.** `scaler.joblib` and `label_encoder.joblib` make inference-time preprocessing identical to training.
 6. **Store arrays as compressed `.npz`.** Binary arrays are much smaller than float strings in CSV (537.83 MB -> 245.22 MB for the same 47 features).
 7. **Move intermediate storage to Parquet + DuckDB.** The benchmark shows a columnar format and an analytical engine cut both file size (70%) and query time (up to ~107x) on the same data, so the next pipeline version replaces intermediate CSVs with Parquet.
+8. **Validate every stage output automatically.** Silent bad data is worse than a crash. `validate.py` fails loudly with a non-zero exit code, and loads each CSV into memory once instead of re-reading it per check (698.6 s -> 155.4 s).
 
 ---
 
@@ -236,7 +269,8 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 - [ ] Replace intermediate CSVs with **Parquet** inside the pipeline, partitioned by capture day
 - [ ] Complete the 47-feature storage format table (load times, Parquet size)
 - [ ] Move dedup and cleaning to **DuckDB** to avoid holding 2.8M rows in pandas memory
-- [ ] Add **data-quality checks** between stages (schema, null/inf counts, row-count assertions, class distribution before/after split)
+- [x] Add **data-quality checks** for every stage output (`validate.py`: schema, null/inf counts, row-count assertions, duplicates, correlation, class distribution before/after split)
+- [ ] Run the data-quality checks **between stages** inside the orchestrated pipeline
 - [ ] Move constant/correlation feature selection to the **training split only**
 - [ ] Normalize label names (remove the non-ASCII dash) and replace deprecated `inplace=True` pandas calls
 - [ ] Orchestrate with **Apache Airflow** (Docker), one task per pipeline step
@@ -253,6 +287,6 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 
 ## 🧰 Tech Stack
 
-**Used:** Python, pandas, NumPy, scikit-learn, joblib, DuckDB, PyArrow (Parquet)
+**Used:** Python, pandas, NumPy, scikit-learn, joblib, DuckDB (benchmarking and validation), PyArrow (Parquet)
 
 **Planned:** Apache Airflow, Docker, PostgreSQL, pytest, GitHub Actions
