@@ -48,3 +48,8 @@ remaining_features.txt
 # Local data folder and OS files
 data/
 .DS_Store
+
+# Environment files
+.env
+.env.*
+*.env

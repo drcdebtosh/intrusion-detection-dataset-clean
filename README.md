@@ -2,7 +2,7 @@
 
 A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2017** intrusion detection dataset. It takes 8 raw daily CSV files (2.83M network-flow records) and produces clean, deduplicated, scaled, stratified train/test arrays ready for modeling.
 
-> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade) is in progress. Done so far: the **Parquet + DuckDB benchmark** (up to ~107x faster queries, 70% smaller files, see [Benchmarks](#-benchmarks-csv-vs-parquet-pandas-vs-duckdb)) and **automated data-quality checks** (33 checks across all stages, see [Data Quality Checks](#-data-quality-checks)). PostgreSQL and Airflow are next. See the [Roadmap](#-roadmap).
+> **Status:** Stage 1 (batch preprocessing in Python) is complete and verified. Stage 2 (data engineering upgrade) is in progress. Done so far: the **Parquet + DuckDB benchmark** (up to ~107x faster queries, 70% smaller files, see [Benchmarks](#-benchmarks-csv-vs-parquet-pandas-vs-duckdb)), **33 automated data-quality checks** (see [Data Quality Checks](#-data-quality-checks)) and a **PostgreSQL warehouse** with a star schema (see [PostgreSQL Warehouse](#-postgresql-warehouse)). Airflow orchestration is next. See the [Roadmap](#-roadmap).
 
 ---
 
@@ -20,6 +20,7 @@ A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2
 | Query speedup (CSV + pandas -> Parquet + DuckDB) | **22.40 s -> 0.21 s (~107x)** |
 | File size (merged, deduplicated data) | **883.1 MB (CSV) -> 261.4 MB (Parquet), 70% smaller** |
 | Data-quality checks | **33 automated checks, all passing** (155.4 s) |
+| PostgreSQL warehouse | **2,520,798 rows** loaded into a star schema in **62.6 s**, all class counts verified |
 
 ### Class distribution (after cleaning)
 
@@ -38,10 +39,10 @@ A reproducible, scaler-leakage-free data preparation pipeline for the **CIC-IDS2
 | Web Attack - Brute Force | 1,470 | 1,176 | 294 |
 | Web Attack - XSS | 652 | 522 | 130 |
 | Infiltration | 36 | 29 | 7 |
-| Web Attack - SQL Injection | 21 | 17 | 4 |
+| Web Attack - Sql Injection | 21 | 17 | 4 |
 | Heartbleed | 11 | 9 | 2 |
 
-The stratified split keeps every class at the same proportion in train and test. Even so, the test set holds only 2 Heartbleed, 4 SQL Injection and 7 Infiltration records, so metrics for these classes are statistically unreliable.
+The stratified split keeps every class at the same proportion in train and test. Even so, the test set holds only 2 Heartbleed, 4 Sql Injection and 7 Infiltration records, so metrics for these classes are statistically unreliable.
 
 ---
 
@@ -166,6 +167,12 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 - **`LabelEncoder`** maps class names (`BENIGN`, `DDoS`, ...) to integers `0`-`14`.
 - Outputs: `train_data.npz` (196.20 MB), `test_data.npz` (49.02 MB), `scaler.joblib`, `label_encoder.joblib`
 
+### Step 5: Validate (`validate.py`)
+- Checks the output of every stage against the expected numbers (33 checks) and exits with code 1 on any failure. See [Data Quality Checks](#-data-quality-checks).
+
+### Step 6: Load to PostgreSQL (`load_to_postgres.py`)
+- Builds a star schema (`dim_attack_type`, `fact_flows`) in PostgreSQL and loads all 2,520,798 rows. See [PostgreSQL Warehouse](#-postgresql-warehouse).
+
 ### Benchmark (`parquet_duckdb_benchmark.py`)
 - Run after Step 1. Converts `CICIDS2017_merged_deduplicated.csv` to Parquet (ZSTD) with DuckDB, compares file sizes, and times the same aggregation four ways (pandas/DuckDB on CSV/Parquet).
 - Output: `CICIDS2017_merged_deduplicated.parquet` (not committed)
@@ -191,11 +198,38 @@ Prepare CIC-IDS2017 so that a model can classify network traffic as **BENIGN** o
 - The expected values (row counts, feature counts, class count) are the baseline numbers from this dataset, stored in one `EXPECTED` block at the top of `validate.py`. If the pipeline is changed on purpose, update them there.
 - The checks currently run after the whole pipeline, not between stages. Wiring them between stages is part of the Airflow step.
 
-Run it after the pipeline:
-
 ```bash
 python validate.py
 ```
+
+---
+
+## 🐘 PostgreSQL Warehouse
+
+The reduced dataset is loaded into PostgreSQL 16 (running in Docker) as a **star schema**:
+
+| Table | Rows | Purpose |
+|---|---:|---|
+| `dim_attack_type` | 15 | One row per traffic class: id, name, `is_attack` flag |
+| `fact_flows` | 2,520,798 | One row per network flow: 47 numeric features + `attack_type_id` |
+
+`load_to_postgres.py` bulk-loads the CSV with `COPY` into a staging table, swaps each label for its dimension id, and **verifies the total and every per-class count against the expected values before committing**. If anything differs, the whole load is rolled back and nothing is saved. A full load takes about **62.6 s**. Credentials are read from a git-ignored `.env` file, never hard-coded.
+
+Example results (queries in `sql/analytics_queries.sql`):
+
+| Query | Result |
+|---|---|
+| Attack vs benign | 83.11% benign (2,095,057), 16.89% attack (425,741) |
+| Rarest classes | Heartbleed 11, Web Attack - Sql Injection 21, Infiltration 36 |
+| Longest average flow | Heartbleed, Infiltration, DoS Hulk, DoS slowloris, DoS Slowhttptest (the slow DoS attacks hold connections open for about 60 s) |
+| Shortest average flow | PortScan, Bot |
+
+An index on `fact_flows(attack_type_id)` lets per-class lookups run as an index-only scan (50.9 ms for a count on one class).
+
+**Notes:**
+- The web-attack labels contain a non-ASCII dash in the raw data. The loader normalizes it to `-` in the database only; the CSV files are unchanged.
+- `dim_capture_day` is not built yet, because the capture day is not kept after the merge step.
+- The database listens on host port **5433** (not the default 5432) to avoid clashing with other local installs.
 
 ---
 
@@ -204,9 +238,9 @@ python validate.py
 - **Feature-selection leakage (mild).** The constant-feature and correlation steps (Step 3) are computed on the full dataset *before* the train/test split. They are unsupervised and never use labels, so the effect is small, but it is not strictly leakage-free. The scaler *is* fit on training data only. Moving Step 3 to run after the split, on the training set only, is on the roadmap.
 - **Known dataset issues.** CIC-IDS2017 has documented flow-construction and labeling errors (Engelen et al., 2021, *"Troubleshooting an Intrusion Detection Dataset: the CICIDS2017 Case Study"*). This pipeline does not correct them, so results should be read as benchmark-style, not production-grade.
 - **Heavy class imbalance.** BENIGN is about 83% of the data, while Heartbleed has 11 records. Stratification keeps rare classes in both splits, but evaluation on them will be noisy.
-- **Label encoding artifact.** The raw labels for web attacks contain a non-ASCII dash that some environments show as `?`. Label normalization is on the roadmap.
+- **Label encoding artifact.** The raw labels for web attacks contain a non-ASCII dash that some environments show as `?`. The PostgreSQL loader normalizes it, but the CSV files and the saved label encoder still hold the raw labels.
 - **Single-machine benchmarks.** All timings come from one laptop and one query. Treat them as a comparison between approaches, not as absolute numbers.
-- **Dataset-specific validation.** `validate.py` checks against the known numbers of this dataset and this pipeline run. It is not a generic validator, and it does not yet detect train/test row overlap.
+- **Dataset-specific validation.** `validate.py` and the loader check against the known numbers of this dataset and this pipeline run. They are not generic validators, and `validate.py` does not yet detect train/test row overlap.
 
 ---
 
@@ -242,7 +276,25 @@ python scale_and_split.py          # Step 4
 python validate.py                   # 33 checks, exits with code 1 on any failure
 ```
 
-### 5. (Optional) Run the Parquet + DuckDB benchmark
+### 5. Load into PostgreSQL
+Requires Docker. Create a `.env` file in the repository root (it is git-ignored) with your own values:
+
+```
+POSTGRES_USER=ids_user
+POSTGRES_PASSWORD=<choose-a-password>
+POSTGRES_DB=ids_warehouse
+```
+
+Use only letters, numbers and underscores in the password. Then:
+
+```bash
+docker compose up -d                 # start PostgreSQL (wait until `docker compose ps` shows "healthy")
+python load_to_postgres.py           # create tables and load 2.5M rows
+```
+
+Try the example queries: `docker exec -it ids_postgres psql -U ids_user -d ids_warehouse`, then paste from `sql/analytics_queries.sql`.
+
+### 6. (Optional) Run the Parquet + DuckDB benchmark
 ```bash
 python parquet_duckdb_benchmark.py   # needs Step 1 output
 ```
@@ -259,6 +311,7 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 6. **Store arrays as compressed `.npz`.** Binary arrays are much smaller than float strings in CSV (537.83 MB -> 245.22 MB for the same 47 features).
 7. **Move intermediate storage to Parquet + DuckDB.** The benchmark shows a columnar format and an analytical engine cut both file size (70%) and query time (up to ~107x) on the same data, so the next pipeline version replaces intermediate CSVs with Parquet.
 8. **Validate every stage output automatically.** Silent bad data is worse than a crash. `validate.py` fails loudly with a non-zero exit code, and loads each CSV into memory once instead of re-reading it per check (698.6 s -> 155.4 s).
+9. **Model the warehouse as a star schema and verify before committing.** Class names live once in `dim_attack_type` and the fact table stores a small integer id. The load runs in a single transaction and compares per-class counts with the expected values, so a bad load leaves the database unchanged. On the first real run this check caught a label-spelling mismatch.
 
 ---
 
@@ -272,9 +325,10 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 - [x] Add **data-quality checks** for every stage output (`validate.py`: schema, null/inf counts, row-count assertions, duplicates, correlation, class distribution before/after split)
 - [ ] Run the data-quality checks **between stages** inside the orchestrated pipeline
 - [ ] Move constant/correlation feature selection to the **training split only**
-- [ ] Normalize label names (remove the non-ASCII dash) and replace deprecated `inplace=True` pandas calls
+- [ ] Normalize label names in the CSVs and the saved label encoder (the PostgreSQL loader already does it) and replace deprecated `inplace=True` pandas calls
 - [ ] Orchestrate with **Apache Airflow** (Docker), one task per pipeline step
-- [ ] Load cleaned data into **PostgreSQL** with a star schema (`fact_flows`, `dim_attack_type`, `dim_capture_day`) and add analytical SQL queries
+- [x] Load cleaned data into **PostgreSQL** with a star schema (`fact_flows`, `dim_attack_type`) and add analytical SQL queries
+- [ ] Add `dim_capture_day` (requires keeping the capture day at merge time)
 - [ ] Move thresholds, paths and seed into `config.yaml`
 - [ ] Add **pytest** unit tests and a **GitHub Actions** CI workflow
 - [ ] Add an architecture diagram and a `docker compose up` quickstart
@@ -287,6 +341,6 @@ python parquet_duckdb_benchmark.py   # needs Step 1 output
 
 ## 🧰 Tech Stack
 
-**Used:** Python, pandas, NumPy, scikit-learn, joblib, DuckDB (benchmarking and validation), PyArrow (Parquet)
+**Used:** Python, pandas, NumPy, scikit-learn, joblib, DuckDB (benchmarking and validation), PyArrow (Parquet), PostgreSQL 16, Docker Compose, psycopg 3, SQL
 
-**Planned:** Apache Airflow, Docker, PostgreSQL, pytest, GitHub Actions
+**Planned:** Apache Airflow, pytest, GitHub Actions
