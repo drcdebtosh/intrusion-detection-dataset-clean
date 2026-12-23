@@ -17,5 +17,31 @@ services:
       timeout: 5s
       retries: 10
 
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    image: ids-airflow:local
+    container_name: ids_airflow
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      # Local single-user setup: no login screen. Never expose this port to a network.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      # Inside Docker the warehouse is reachable by its service name, on its internal port
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+    ports:
+      - "8080:8080"
+    volumes:
+      - airflow_home:/opt/airflow            # Airflow's own database and logs
+      - ./dags:/opt/airflow/dags             # the DAG files in this repo
+      - .:/opt/airflow/project               # the pipeline scripts and data
+    command: standalone
+
 volumes:
   pgdata:
+  airflow_home:
